@@ -1,0 +1,8 @@
+{
+  "name": "AI Photo Cleaner",
+  "description": "Clean Your Photos. Enhance Their Quality. Download Instantly. Privacy-first browser metadata cleaner and photo quality enhancer.",
+  "requestFramePermissions": [],
+  "majorCapabilities": [
+    "MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"
+  ]
+}

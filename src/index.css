@@ -1,0 +1,198 @@
+@import "tailwindcss";
+
+@layer base {
+  :root {
+    --font-display: "Outfit", system-ui, -apple-system, sans-serif;
+    --font-sans: "Plus Jakarta Sans", system-ui, -apple-system, sans-serif;
+    --font-mono: "JetBrains Mono", ui-monospace, SFMono-Regular, monospace;
+  }
+
+  html {
+    font-family: var(--font-sans);
+    scroll-behavior: smooth;
+    color-scheme: dark;
+  }
+
+  h1,
+  h2,
+  h3,
+  h4,
+  .font-display {
+    font-family: var(--font-display);
+  }
+
+  .font-mono-tabular {
+    font-family: var(--font-mono);
+    font-variant-numeric: tabular-nums;
+  }
+}
+
+/* 3D Metallic Intro Animations */
+@keyframes intro-3d-entrance {
+  0% {
+    opacity: 0;
+    transform: perspective(1100px) rotateX(28deg) rotateY(-24deg) scale(0.84) translateZ(-90px);
+    filter: blur(8px);
+  }
+  24% {
+    opacity: 1;
+    transform: perspective(1100px) rotateX(6deg) rotateY(-6deg) scale(1.02) translateZ(18px);
+    filter: blur(0px);
+  }
+  58% {
+    opacity: 1;
+    transform: perspective(1100px) rotateX(-5deg) rotateY(7deg) scale(1.04) translateZ(26px);
+    filter: blur(0px);
+  }
+  84% {
+    opacity: 1;
+    transform: perspective(1100px) rotateX(0deg) rotateY(0deg) scale(1) translateZ(0px);
+    filter: blur(0px);
+  }
+  100% {
+    opacity: 0;
+    transform: perspective(1100px) rotateX(-8deg) rotateY(4deg) scale(1.06) translateZ(40px);
+    filter: blur(6px);
+  }
+}
+
+@keyframes metallic-shimmer {
+  0% {
+    background-position: -220% 50%;
+  }
+  100% {
+    background-position: 220% 50%;
+  }
+}
+
+@keyframes intro-orbit-glow {
+  0%,
+  100% {
+    transform: translate3d(-4%, -2%, 0) scale(1);
+    opacity: 0.55;
+  }
+  50% {
+    transform: translate3d(4%, 3%, 0) scale(1.12);
+    opacity: 0.85;
+  }
+}
+
+@keyframes intro-progress {
+  0% {
+    transform: scaleX(0);
+  }
+  100% {
+    transform: scaleX(1);
+  }
+}
+
+@keyframes subtle-footer-glow {
+  0%,
+  100% {
+    text-shadow: 0 0 10px rgba(168, 85, 247, 0.35), 0 0 22px rgba(59, 130, 246, 0.22);
+    opacity: 0.88;
+  }
+  50% {
+    text-shadow: 0 0 18px rgba(192, 132, 252, 0.65), 0 0 34px rgba(96, 165, 250, 0.45);
+    opacity: 1;
+  }
+}
+
+@keyframes cta-pulse-glow {
+  0%,
+  100% {
+    box-shadow: 0 0 22px rgba(147, 51, 234, 0.45), 0 0 48px rgba(59, 130, 246, 0.22);
+  }
+  50% {
+    box-shadow: 0 0 32px rgba(168, 85, 247, 0.7), 0 0 64px rgba(59, 130, 246, 0.38);
+  }
+}
+
+@keyframes success-pop {
+  0% {
+    opacity: 0;
+    transform: scale(0.82) translateY(6px);
+  }
+  65% {
+    opacity: 1;
+    transform: scale(1.03) translateY(0);
+  }
+  100% {
+    opacity: 1;
+    transform: scale(1) translateY(0);
+  }
+}
+
+.animate-intro-3d {
+  animation: intro-3d-entrance 5s cubic-bezier(0.22, 1, 0.36, 1) forwards;
+  transform-style: preserve-3d;
+  will-change: transform, opacity, filter;
+}
+
+.metallic-text-3d {
+  background: linear-gradient(
+    112deg,
+    #cbd5e1 0%,
+    #ffffff 18%,
+    #a78bfa 32%,
+    #f8fafc 48%,
+    #60a5fa 64%,
+    #ffffff 80%,
+    #94a3b8 100%
+  );
+  background-size: 240% 100%;
+  -webkit-background-clip: text;
+  background-clip: text;
+  color: transparent;
+  animation: metallic-shimmer 3.4s linear infinite;
+  filter: drop-shadow(0 6px 18px rgba(139, 92, 246, 0.38))
+    drop-shadow(0 2px 3px rgba(0, 0, 0, 0.85));
+}
+
+.animate-intro-orbit {
+  animation: intro-orbit-glow 4.5s ease-in-out infinite;
+  will-change: transform, opacity;
+}
+
+.animate-intro-progress {
+  transform-origin: left center;
+  animation: intro-progress 5s linear forwards;
+  will-change: transform;
+}
+
+.animate-footer-glow {
+  animation: subtle-footer-glow 3.6s ease-in-out infinite;
+}
+
+.animate-cta-glow {
+  animation: cta-pulse-glow 2.8s ease-in-out infinite;
+}
+
+.animate-success-pop {
+  animation: success-pop 0.42s cubic-bezier(0.16, 1, 0.3, 1) forwards;
+}
+
+/* Glassmorphism surfaces */
+.glass-panel {
+  background: linear-gradient(160deg, rgba(24, 16, 44, 0.72) 0%, rgba(11, 8, 20, 0.84) 100%);
+  backdrop-filter: blur(18px);
+  -webkit-backdrop-filter: blur(18px);
+  border: 1px solid rgba(167, 139, 250, 0.14);
+}
+
+.glass-panel-subtle {
+  background: rgba(16, 11, 30, 0.62);
+  backdrop-filter: blur(12px);
+  -webkit-backdrop-filter: blur(12px);
+  border: 1px solid rgba(255, 255, 255, 0.08);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .animate-intro-3d,
+  .metallic-text-3d,
+  .animate-intro-orbit,
+  .animate-footer-glow,
+  .animate-cta-glow {
+    animation: none !important;
+  }
+}
