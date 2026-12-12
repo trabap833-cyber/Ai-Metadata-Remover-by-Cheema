@@ -1,0 +1,4 @@
+User-agent: *
+Allow: /
+
+Sitemap: https://ai-metadata-remover-by-cheema.vercel.app/sitemap.xml
