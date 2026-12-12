@@ -58,9 +58,9 @@ export function IntroScreen({ onComplete }: IntroScreenProps) {
             Developed by Abdullah Cheema
           </p>
 
-          <h1 className="font-display metallic-text-3d relative text-balance text-3xl font-extrabold tracking-tight sm:text-5xl md:text-6xl">
+          <p className="font-display metallic-text-3d relative text-balance text-3xl font-extrabold tracking-tight sm:text-5xl md:text-6xl">
             Developed by Abdullah Cheema
-          </h1>
+          </p>
         </div>
 
         {/* 5-second progress bar */}

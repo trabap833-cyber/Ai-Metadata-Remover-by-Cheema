@@ -262,6 +262,9 @@ export default function App() {
           <p className="mt-4 text-balance text-base font-medium text-slate-300 sm:text-lg">
             Clean Your Photos. Enhance Their Quality. Download Instantly.
           </p>
+          <p className="mx-auto mt-3 max-w-2xl text-sm leading-relaxed text-slate-400">
+            AI Metadata Remover by Cheema is a free online photo metadata remover and image enhancer. Remove photo metadata online—including GPS coordinates, camera details, and personal EXIF tags—while preserving C2PA Content Credentials and naturally refining image clarity right in your browser.
+          </p>
         </div>
 
         {/* Core Workspace */}
