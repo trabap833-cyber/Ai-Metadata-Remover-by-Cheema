@@ -1,14 +1,20 @@
-import type { EnhancementOptions } from '../types/photo';
+import type {
+  AutoAnalysisMetrics,
+  EditPipelineConfig,
+  FilterId,
+  ManualAdjustments,
+} from '../types/photo';
+import { ZERO_ADJUSTMENTS } from '../types/photo';
 
 interface WorkerInput {
+  requestId?: number;
+  mode: 'analyze-and-process' | 'process-only';
   buffer: ArrayBuffer;
   width: number;
   height: number;
-  options: EnhancementOptions;
-}
-
-function clampByte(v: number): number {
-  return v < 0 ? 0 : v > 255 ? 255 : v | 0;
+  config: EditPipelineConfig;
+  autoWb?: { r: number; g: number; b: number };
+  reportProgress?: boolean;
 }
 
 interface WorkerGlobal {
@@ -17,46 +23,49 @@ interface WorkerGlobal {
 
 const workerSelf = self as unknown as WorkerGlobal;
 
-function postProgress(stage: string, percent: number) {
-  workerSelf.postMessage({ type: 'progress', stage, percent });
+function clampByte(v: number): number {
+  return v < 0 ? 0 : v > 255 ? 255 : v | 0;
 }
 
-function getPresetStrength(options: EnhancementOptions) {
-  switch (options.preset) {
-    case 'natural':
-      return { denoise: 0.35, contrast: 0.14, vibrance: 0.12, sharpen: 0.32, wb: 0.35 };
-    case 'crisp':
-      return { denoise: 0.45, contrast: 0.24, vibrance: 0.18, sharpen: 0.58, wb: 0.45 };
-    case 'clean-only':
-      return { denoise: 0, contrast: 0, vibrance: 0, sharpen: 0, wb: 0 };
-    case 'balanced':
-    default:
-      return { denoise: 0.4, contrast: 0.19, vibrance: 0.15, sharpen: 0.44, wb: 0.4 };
+function clamp01(v: number): number {
+  return v < 0 ? 0 : v > 1 ? 1 : v;
+}
+
+function postProgress(stage: string, percent: number, enabled: boolean) {
+  if (enabled) {
+    workerSelf.postMessage({ type: 'progress', stage, percent });
   }
 }
 
-self.onmessage = (event: MessageEvent<WorkerInput>) => {
-  const { buffer, width, height, options } = event.data;
-  const data = new Uint8ClampedArray(buffer);
+function computeSkinProbability(r: number, g: number, b: number): number {
+  const y = 0.299 * r + 0.587 * g + 0.114 * b;
+  if (y < 42) return 0;
+  const cb = 128 - 0.168736 * r - 0.331264 * g + 0.5 * b;
+  const cr = 128 + 0.5 * r - 0.418688 * g - 0.081312 * b;
+  if (cb >= 77 && cb <= 127 && cr >= 133 && cr <= 173 && r > g && g > b - 6) {
+    // Smooth falloff from locus center (cb ~ 102, cr ~ 151)
+    const dCb = Math.abs(cb - 102) / 26;
+    const dCr = Math.abs(cr - 151) / 22;
+    return clamp01(1 - Math.max(dCb, dCr) * 0.75);
+  }
+  return 0;
+}
+
+function analyzePhotoPixels(
+  data: Uint8ClampedArray,
+  width: number,
+  height: number
+): AutoAnalysisMetrics {
   const pixelCount = width * height;
-
-  if (options.preset === 'clean-only') {
-    postProgress('Finalizing metadata-free pixels', 92);
-    workerSelf.postMessage({ type: 'done', buffer: data.buffer }, [data.buffer]);
-    return;
-  }
-
-  const strength = getPresetStrength(options);
-
-  // 1. Analyze histogram & color balance via fast strided sampling
-  postProgress('Analyzing exposure, color balance & noise', 25);
-
-  const stride = Math.max(1, Math.floor(pixelCount / 65000));
+  const stride = Math.max(1, Math.floor(pixelCount / 55000));
   const lumHist = new Uint32Array(256);
+
   let sumR = 0;
   let sumG = 0;
   let sumB = 0;
+  let sumLum = 0;
   let sampleCount = 0;
+  let skinCount = 0;
 
   for (let p = 0; p < pixelCount; p += stride) {
     const idx = p * 4;
@@ -64,34 +73,37 @@ self.onmessage = (event: MessageEvent<WorkerInput>) => {
     const r = data[idx];
     const g = data[idx + 1];
     const b = data[idx + 2];
-    const lum = (0.299 * r + 0.587 * g + 0.114 * b) | 0;
-    lumHist[lum]++;
+    const lum = 0.299 * r + 0.587 * g + 0.114 * b;
+    lumHist[clampByte(lum)]++;
     sumR += r;
     sumG += g;
     sumB += b;
+    sumLum += lum;
+    if (computeSkinProbability(r, g, b) > 0.45) {
+      skinCount++;
+    }
     sampleCount++;
   }
 
-  // Compute percentiles
-  let p05 = 0;
+  let p05 = 8;
   let p50 = 128;
-  let p95 = 255;
+  let p95 = 242;
   if (sampleCount > 0) {
-    const t05 = sampleCount * 0.04;
+    const t05 = sampleCount * 0.05;
     const t50 = sampleCount * 0.5;
-    const t95 = sampleCount * 0.96;
+    const t95 = sampleCount * 0.95;
     let acc = 0;
-    let f05 = false;
-    let f50 = false;
+    let got05 = false;
+    let got50 = false;
     for (let i = 0; i < 256; i++) {
       acc += lumHist[i];
-      if (!f05 && acc >= t05) {
+      if (!got05 && acc >= t05) {
         p05 = i;
-        f05 = true;
+        got05 = true;
       }
-      if (!f50 && acc >= t50) {
+      if (!got50 && acc >= t50) {
         p50 = i;
-        f50 = true;
+        got50 = true;
       }
       if (acc >= t95) {
         p95 = i;
@@ -100,101 +112,245 @@ self.onmessage = (event: MessageEvent<WorkerInput>) => {
     }
   }
 
-  // Gentle auto white balance gains (tightly clamped so natural lighting/skin stay faithful)
-  let gainR = 1;
-  let gainG = 1;
-  let gainB = 1;
-  if (options.colorCorrection && sampleCount > 0) {
+  // Estimate image noise from local flat-region luminance differences
+  let noiseAccum = 0;
+  let noiseSamples = 0;
+  const rowStep = Math.max(2, Math.floor(height / 140));
+  const colStep = Math.max(2, Math.floor(width / 140));
+  for (let y = 1; y < height - 1; y += rowStep) {
+    for (let x = 1; x < width - 1; x += colStep) {
+      const idx = (y * width + x) * 4;
+      const idxR = idx + 4;
+      const idxD = idx + width * 4;
+      const l0 = 0.299 * data[idx] + 0.587 * data[idx + 1] + 0.114 * data[idx + 2];
+      const l1 = 0.299 * data[idxR] + 0.587 * data[idxR + 1] + 0.114 * data[idxR + 2];
+      const l2 = 0.299 * data[idxD] + 0.587 * data[idxD + 1] + 0.114 * data[idxD + 2];
+      const diff = Math.abs(l0 - l1) + Math.abs(l0 - l2);
+      if (diff < 18) {
+        noiseAccum += diff;
+        noiseSamples++;
+      }
+    }
+  }
+
+  const estimatedNoise = noiseSamples > 0 ? noiseAccum / (noiseSamples * 2) : 2.0;
+  const meanLuminance = sampleCount > 0 ? sumLum / sampleCount : 128;
+  const skinPixelRatio = sampleCount > 0 ? skinCount / sampleCount : 0;
+  const isLowLight = p50 < 98 || meanLuminance < 95;
+  const dynamicSpread = p95 - p05;
+  const isHighContrast = dynamicSpread > 205;
+  const isPortraitLikely = skinPixelRatio > 0.08;
+
+  // Gentle auto white-balance gains (heavily restrained on portraits to preserve natural skin)
+  let wbGainR = 1;
+  let wbGainG = 1;
+  let wbGainB = 1;
+  if (sampleCount > 0) {
     const avgR = sumR / sampleCount;
     const avgG = sumG / sampleCount;
     const avgB = sumB / sampleCount;
     const avgGray = (avgR + avgG + avgB) / 3;
-    if (avgGray > 18 && avgR > 8 && avgG > 8 && avgB > 8) {
-      const rawR = avgGray / avgR;
-      const rawG = avgGray / avgG;
-      const rawB = avgGray / avgB;
-      gainR = Math.min(1.07, Math.max(0.93, 1 + (rawR - 1) * strength.wb));
-      gainG = Math.min(1.04, Math.max(0.96, 1 + (rawG - 1) * strength.wb));
-      gainB = Math.min(1.07, Math.max(0.93, 1 + (rawB - 1) * strength.wb));
+    if (avgGray > 20 && avgR > 10 && avgG > 10 && avgB > 10) {
+      const damping = isPortraitLikely ? 0.26 : 0.42;
+      wbGainR = Math.min(1.06, Math.max(0.94, 1 + (avgGray / avgR - 1) * damping));
+      wbGainG = Math.min(1.03, Math.max(0.97, 1 + (avgGray / avgG - 1) * damping));
+      wbGainB = Math.min(1.06, Math.max(0.94, 1 + (avgGray / avgB - 1) * damping));
     }
   }
 
-  // Adaptive exposure & S-curve LUT
-  const lutR = new Uint8Array(256);
-  const lutG = new Uint8Array(256);
-  const lutB = new Uint8Array(256);
+  // Adaptive iPhone-inspired baseline adjustments tailored to this photo
+  const exposure =
+    p50 < 108
+      ? Math.round(Math.min(26, ((108 - p50) / 108) * 30))
+      : p50 > 172
+        ? Math.round(Math.max(-14, ((172 - p50) / 80) * 16))
+        : 3;
 
-  // Subtle black/white point stretch (capped so shadows/highlights aren't clipped)
-  const blackLift = options.toneAndContrast ? Math.min(14, Math.max(0, p05 * 0.45)) : 0;
-  const whiteScale =
-    options.toneAndContrast && p95 < 245 ? Math.min(1.09, 250 / Math.max(195, p95)) : 1.0;
+  const brilliance = isLowLight ? 24 : isHighContrast ? 18 : 14;
+  const highlights = p95 > 224 ? Math.round(Math.max(-34, -((p95 - 224) / 31) * 28 - 8)) : -8;
+  const shadows = p05 < 24 || isHighContrast ? Math.round(Math.min(30, 14 + (24 - Math.min(24, p05)) * 0.7)) : 10;
+  const contrast = dynamicSpread < 165 ? 14 : isHighContrast ? 4 : 9;
+  const vibrance = isPortraitLikely ? 14 : 18;
+  const clarity = isPortraitLikely ? 6 : 11;
+  const sharpness = isLowLight ? 16 : isPortraitLikely ? 20 : 26;
+  const definition = isPortraitLikely ? 10 : 16;
+  const noiseReduction =
+    estimatedNoise > 3.2 ? 36 : estimatedNoise > 2.2 ? 22 : isLowLight ? 26 : 10;
 
-  // Shadow lift if median is dark
-  const shadowLift =
-    options.toneAndContrast && p50 < 115 ? Math.min(0.18, ((115 - p50) / 115) * 0.18) : 0;
+  return {
+    meanLuminance,
+    p05,
+    p50,
+    p95,
+    estimatedNoise,
+    skinPixelRatio,
+    isLowLight,
+    isHighContrast,
+    isPortraitLikely,
+    wbGainR,
+    wbGainG,
+    wbGainB,
+    recommendedAdjustments: {
+      ...ZERO_ADJUSTMENTS,
+      exposure,
+      brilliance,
+      brightness: 0,
+      contrast,
+      highlights,
+      shadows,
+      saturation: 2,
+      vibrance,
+      warmth: isPortraitLikely ? 4 : 0,
+      tint: 0,
+      sharpness,
+      definition,
+      clarity,
+      noiseReduction,
+      vignette: 0,
+    },
+  };
+}
 
-  const sCurveAmount = options.toneAndContrast ? strength.contrast : 0;
+function applyFilterLook(
+  r: number,
+  g: number,
+  b: number,
+  lum: number,
+  filter: FilterId,
+  intensity: number,
+  skinProb: number
+): [number, number, number] {
+  if (filter === 'none' || intensity <= 0) return [r, g, b];
 
-  for (let i = 0; i < 256; i++) {
-    const buildChannel = (gain: number) => {
-      let n = ((i - blackLift) * whiteScale * gain) / 255;
-      n = Math.min(1, Math.max(0, n));
+  const t = clamp01(intensity / 100);
+  let fr = r;
+  let fg = g;
+  let fb = b;
 
-      // Gentle shadow recovery without blowing highlights
-      if (shadowLift > 0) {
-        n = n + shadowLift * Math.sin(Math.PI * Math.pow(n, 0.75)) * (1 - n);
-      }
-
-      // Smooth S-curve contrast
-      if (sCurveAmount > 0) {
-        const s = n * n * (3 - 2 * n);
-        n = n + (s - n) * sCurveAmount;
-      }
-
-      return clampByte(n * 255 + 0.5);
-    };
-
-    lutR[i] = buildChannel(gainR);
-    lutG[i] = buildChannel(gainG);
-    lutB[i] = buildChannel(gainB);
-  }
-
-  // 2. Apply tone, white-balance & skin-safe natural vibrance
-  postProgress('Applying natural color & tone correction', 45);
-  const vibranceAmt = options.colorCorrection ? strength.vibrance : 0;
-
-  for (let i = 0; i < data.length; i += 4) {
-    let r = lutR[data[i]];
-    let g = lutG[data[i + 1]];
-    let b = lutB[data[i + 2]];
-
-    if (vibranceAmt > 0) {
-      const maxC = r > g ? (r > b ? r : b) : g > b ? g : b;
-      const minC = r < g ? (r < b ? r : b) : g < b ? g : b;
+  switch (filter) {
+    case 'natural': {
+      // Clean balanced midtone lift & mild vibrance
+      const lift = Math.sin(Math.PI * (lum / 255)) * 6;
       const avg = (r + g + b) / 3;
-      const sat = maxC > 0 ? (maxC - minC) / maxC : 0;
-
-      // Protect warm skin-tone region (R > G > B) from over-saturation
-      const isSkinLike = r > g && g > b && r - b > 12 && r - g < 85;
-      const skinDamping = isSkinLike ? 0.42 : 1.0;
-      const boost = vibranceAmt * skinDamping * (1 - sat);
-
-      r = clampByte(r + (r - avg) * boost);
-      g = clampByte(g + (g - avg) * boost);
-      b = clampByte(b + (b - avg) * boost);
+      const boost = 0.08 * (1 - skinProb * 0.5);
+      fr = r + lift + (r - avg) * boost;
+      fg = g + lift + (g - avg) * boost;
+      fb = b + lift + (b - avg) * boost;
+      break;
     }
-
-    data[i] = r;
-    data[i + 1] = g;
-    data[i + 2] = b;
+    case 'vivid': {
+      // Rich luminous punch with gentle contrast
+      const nL = lum / 255;
+      const cDelta = (nL * nL * (3 - 2 * nL) - nL) * 42;
+      const avg = (r + g + b) / 3;
+      const boost = 0.28 * (1 - skinProb * 0.45);
+      fr = r + cDelta + (r - avg) * boost;
+      fg = g + cDelta + (g - avg) * boost;
+      fb = b + cDelta + (b - avg) * boost;
+      break;
+    }
+    case 'cinematic': {
+      // Filmic teal shadows + warm amber highlights + rich S-curve
+      const nL = lum / 255;
+      const shadowW = Math.pow(1 - nL, 1.5);
+      const highW = Math.pow(nL, 1.4);
+      const cDelta = (nL * nL * (3 - 2 * nL) - nL) * 48;
+      fr = r + cDelta - shadowW * 12 + highW * 16;
+      fg = g + cDelta + shadowW * 4 + highW * 4;
+      fb = b + cDelta + shadowW * 18 - highW * 14;
+      break;
+    }
+    case 'dramatic': {
+      // Deep contrast, slightly muted chroma, rich blacks
+      const nL = lum / 255;
+      const sCurve = nL * nL * (3 - 2 * nL);
+      const cDelta = (sCurve - nL) * 84;
+      const avg = (r + g + b) / 3;
+      const mute = -0.18;
+      fr = r + cDelta + (r - avg) * mute;
+      fg = g + cDelta + (g - avg) * mute;
+      fb = b + cDelta + (b - avg) * mute;
+      break;
+    }
+    case 'portrait': {
+      // Soft skin-flattering luminance & warm gentle highlight roll-off
+      const nL = lum / 255;
+      const softGlow = Math.sin(Math.PI * nL) * 11;
+      const skinWarm = skinProb * 7;
+      fr = r + softGlow + skinWarm;
+      fg = g + softGlow + skinWarm * 0.45;
+      fb = b + softGlow - skinWarm * 0.3;
+      break;
+    }
+    case 'warm': {
+      // Golden hour amber warmth
+      fr = r + 18;
+      fg = g + 6;
+      fb = b - 16;
+      break;
+    }
+    case 'cool': {
+      // Crisp arctic blue tone
+      fr = r - 14;
+      fg = g + 2;
+      fb = b + 18;
+      break;
+    }
+    case 'vintage': {
+      // Matte lifted blacks + warm faded midtones
+      const nL = lum / 255;
+      const fade = (1 - nL) * 18;
+      const avg = (r + g + b) / 3;
+      fr = r * 0.94 + fade + 12 + (r - avg) * -0.12;
+      fg = g * 0.93 + fade + 4 + (g - avg) * -0.12;
+      fb = b * 0.86 + fade - 10 + (b - avg) * -0.12;
+      break;
+    }
+    case 'bw': {
+      // Classic silver-gelatin monochrome with balanced contrast
+      const mono = 0.299 * r + 0.587 * g + 0.114 * b;
+      const nL = mono / 255;
+      const s = nL * nL * (3 - 2 * nL);
+      const contrasted = mono + (s - nL) * 44;
+      fr = contrasted;
+      fg = contrasted;
+      fb = contrasted;
+      break;
+    }
+    default:
+      break;
   }
 
-  // 3. Edge-preserving noise reduction (luminance & chroma range-gated 3x3 smoothing)
-  if (options.noiseReduction && strength.denoise > 0) {
-    postProgress('Reducing image noise while preserving detail', 65);
+  return [
+    r + (fr - r) * t,
+    g + (fg - g) * t,
+    b + (fb - b) * t,
+  ];
+}
+
+function runPipeline(
+  data: Uint8ClampedArray,
+  width: number,
+  height: number,
+  config: EditPipelineConfig,
+  wb: { r: number; g: number; b: number },
+  reportProgress: boolean
+) {
+  const pixelCount = width * height;
+  const adj = config.adjustments;
+
+  if (config.mode === 'clean-only') {
+    postProgress('Finalizing metadata-free pixels', 92, reportProgress);
+    return;
+  }
+
+  // Stage 1: Edge-preserving noise reduction first so sharpening never amplifies noise
+  if (adj.noiseReduction > 0) {
+    postProgress('Reducing image noise while preserving detail', 34, reportProgress);
     const copy = new Uint8ClampedArray(data);
-    const rangeThreshold = 18 + strength.denoise * 16; // ~24-26 intensity diff
-    const blend = 0.42 * strength.denoise;
+    const strength = clamp01(adj.noiseReduction / 100);
+    const rangeThreshold = 14 + strength * 24;
+    const blend = 0.22 + strength * 0.42;
 
     for (let y = 1; y < height - 1; y++) {
       const rowOffset = y * width;
@@ -210,16 +366,14 @@ self.onmessage = (event: MessageEvent<WorkerInput>) => {
         let accB = cb;
         let wSum = 1;
 
-        // 4-connected + 4-diagonal compact check
-        const neighbors = [
-          cIdx - 4,
-          cIdx + 4,
-          cIdx - width * 4,
-          cIdx + width * 4,
-        ];
+        const n0 = cIdx - 4;
+        const n1 = cIdx + 4;
+        const n2 = cIdx - width * 4;
+        const n3 = cIdx + width * 4;
 
-        for (let n = 0; n < 4; n++) {
-          const nIdx = neighbors[n];
+        const neighbors = [n0, n1, n2, n3];
+        for (let k = 0; k < 4; k++) {
+          const nIdx = neighbors[k];
           const nr = copy[nIdx];
           const ng = copy[nIdx + 1];
           const nb = copy[nIdx + 2];
@@ -234,65 +388,302 @@ self.onmessage = (event: MessageEvent<WorkerInput>) => {
           }
         }
 
-        if (wSum > 1.2) {
-          const avgR = accR / wSum;
-          const avgG = accG / wSum;
-          const avgB = accB / wSum;
-          data[cIdx] = clampByte(cr + (avgR - cr) * blend);
-          data[cIdx + 1] = clampByte(cg + (avgG - cg) * blend);
-          data[cIdx + 2] = clampByte(cb + (avgB - cb) * blend);
+        if (wSum > 1.15) {
+          data[cIdx] = clampByte(cr + (accR / wSum - cr) * blend);
+          data[cIdx + 1] = clampByte(cg + (accG / wSum - cg) * blend);
+          data[cIdx + 2] = clampByte(cb + (accB / wSum - cb) * blend);
         }
       }
     }
   }
 
-  // 4. Luminance-only adaptive unsharp masking (crispness without color halos or noise spikes)
-  if (options.sharpness && strength.sharpen > 0) {
-    postProgress('Enhancing clarity & natural sharpness', 84);
+  // Stage 2: Tone, Exposure, Brilliance, Highlights, Shadows, Contrast, Warmth, Tint, Color & Filter
+  postProgress('Optimizing exposure, tone, color & portrait lighting', 58, reportProgress);
+
+  const expGain = Math.pow(2, (adj.exposure / 100) * 1.15);
+  const brightOffset = (adj.brightness / 100) * 58;
+  const contrastAmt = adj.contrast / 100; // -1 to +1
+  const brillianceAmt = adj.brilliance / 100;
+  const highlightsAmt = adj.highlights / 100;
+  const shadowsAmt = adj.shadows / 100;
+  const satAmt = adj.saturation / 100;
+  const vibAmt = adj.vibrance / 100;
+
+  // Warmth & Tint multipliers
+  const warmthShift = (adj.warmth / 100) * 26;
+  const tintShift = (adj.tint / 100) * 22;
+
+  const useWb = config.mode === 'auto';
+  const gainR = useWb ? wb.r : 1;
+  const gainG = useWb ? wb.g : 1;
+  const gainB = useWb ? wb.b : 1;
+
+  // Vignette precomputed geometry
+  const hasVignette = Math.abs(adj.vignette) > 0.5;
+  const vignetteStrength = (adj.vignette / 100) * 0.68;
+  const halfW = width * 0.5;
+  const halfH = height * 0.5;
+  const invHalfW = halfW > 0 ? 1 / halfW : 0;
+  const invHalfH = halfH > 0 ? 1 / halfH : 0;
+
+  for (let p = 0; p < pixelCount; p++) {
+    const idx = p * 4;
+    if (data[idx + 3] === 0) continue;
+
+    let r = data[idx] * gainR * expGain + warmthShift;
+    let g = data[idx + 1] * gainG * expGain - tintShift;
+    let b = data[idx + 2] * gainB * expGain - warmthShift;
+
+    // Brightness
+    if (brightOffset !== 0) {
+      r += brightOffset;
+      g += brightOffset;
+      b += brightOffset;
+    }
+
+    r = r < 0 ? 0 : r > 255 ? 255 : r;
+    g = g < 0 ? 0 : g > 255 ? 255 : g;
+    b = b < 0 ? 0 : b > 255 ? 255 : b;
+
+    const lum = 0.299 * r + 0.587 * g + 0.114 * b;
+    const nL = lum / 255;
+
+    // Tone curve delta (Brilliance + Shadows + Highlights + Contrast) applied smoothly via luminance ratio
+    let targetNL = nL;
+
+    if (brillianceAmt !== 0) {
+      // iPhone-style brilliance: lifts shadows/midtones while protecting peak highlights
+      const curveWeight = Math.sin(Math.PI * Math.pow(nL, 0.72)) * (1 - nL * 0.35);
+      targetNL += brillianceAmt * 0.24 * curveWeight;
+    }
+
+    if (shadowsAmt !== 0) {
+      const shadowMask = Math.pow(1 - nL, 2.1);
+      targetNL += shadowsAmt * 0.32 * shadowMask;
+    }
+
+    if (highlightsAmt !== 0) {
+      const highMask = Math.pow(nL, 2.0);
+      targetNL += highlightsAmt * 0.28 * highMask;
+    }
+
+    if (contrastAmt !== 0) {
+      const sCurve = targetNL * targetNL * (3 - 2 * targetNL);
+      if (contrastAmt > 0) {
+        targetNL = targetNL + (sCurve - targetNL) * contrastAmt * 0.85;
+      } else {
+        targetNL = targetNL + (0.5 - targetNL) * (-contrastAmt * 0.45);
+      }
+    }
+
+    targetNL = clamp01(targetNL);
+
+    if (lum > 1) {
+      const scale = (targetNL * 255) / lum;
+      r *= scale;
+      g *= scale;
+      b *= scale;
+    } else if (targetNL > 0) {
+      const add = targetNL * 255;
+      r += add;
+      g += add;
+      b += add;
+    }
+
+    // Detect skin probability once on toned pixel to protect natural skin tones
+    const skinProb = computeSkinProbability(r, g, b);
+
+    // Global Saturation & Skin-Safe Vibrance
+    if (satAmt !== 0 || vibAmt !== 0) {
+      const curLum = 0.299 * r + 0.587 * g + 0.114 * b;
+      const maxC = r > g ? (r > b ? r : b) : g > b ? g : b;
+      const minC = r < g ? (r < b ? r : b) : g < b ? g : b;
+      const curSat = maxC > 1 ? (maxC - minC) / maxC : 0;
+
+      const skinDamp = 1 - skinProb * 0.58;
+      const vibFactor = vibAmt * (1 - curSat) * (vibAmt > 0 ? skinDamp : 1) * 0.85;
+      const totalChromaScale = Math.max(0, 1 + satAmt + vibFactor);
+
+      r = curLum + (r - curLum) * totalChromaScale;
+      g = curLum + (g - curLum) * totalChromaScale;
+      b = curLum + (b - curLum) * totalChromaScale;
+    }
+
+    // Apply Selected Professional Filter
+    if (config.filter !== 'none' && config.filterIntensity > 0) {
+      const curLum = 0.299 * r + 0.587 * g + 0.114 * b;
+      [r, g, b] = applyFilterLook(
+        r,
+        g,
+        b,
+        curLum,
+        config.filter,
+        config.filterIntensity,
+        skinProb
+      );
+    }
+
+    // Vignette
+    if (hasVignette) {
+      const y = (p / width) | 0;
+      const x = p - y * width;
+      const dx = (x - halfW) * invHalfW;
+      const dy = (y - halfH) * invHalfH;
+      const distSq = dx * dx + dy * dy; // 0 at center, ~2 at corners
+      const vigFactor = Math.max(0.25, Math.min(1.45, 1 - vignetteStrength * Math.max(0, distSq - 0.22) * 0.55));
+      r *= vigFactor;
+      g *= vigFactor;
+      b *= vigFactor;
+    }
+
+    data[idx] = clampByte(r);
+    data[idx + 1] = clampByte(g);
+    data[idx + 2] = clampByte(b);
+  }
+
+  // Stage 3: Clarity (wide local midtone contrast), Definition (medium detail) & Sharpness (fine detail)
+  const hasClarity = Math.abs(adj.clarity) > 0.5;
+  const hasDefinition = adj.definition > 0.5;
+  const hasSharpness = adj.sharpness > 0.5;
+
+  if (hasClarity || hasDefinition || hasSharpness) {
+    postProgress('Refining sharpness, definition & micro-contrast', 82, reportProgress);
     const lum = new Float32Array(pixelCount);
     for (let p = 0; p < pixelCount; p++) {
       const idx = p * 4;
       lum[p] = 0.299 * data[idx] + 0.587 * data[idx + 1] + 0.114 * data[idx + 2];
     }
 
-    const amount = strength.sharpen;
-    const coringThreshold = 2.6; // Suppresses micro-noise amplification in smooth areas
+    // Fine 3x3 Gaussian blur for Sharpness & Definition
+    const sharpAmt = (adj.sharpness / 100) * 0.85;
+    const defAmt = (adj.definition / 100) * 0.65;
+    const clarityAmt = (adj.clarity / 100) * 0.55;
 
+    // Precompute separable 5-tap blur if clarity or definition is active
+    let wideBlur: Float32Array | null = null;
+    if (hasClarity || hasDefinition) {
+      const horiz = new Float32Array(pixelCount);
+      wideBlur = new Float32Array(pixelCount);
+      for (let y = 0; y < height; y++) {
+        const row = y * width;
+        for (let x = 0; x < width; x++) {
+          const x2 = x - 2 < 0 ? 0 : x - 2;
+          const x1 = x - 1 < 0 ? 0 : x - 1;
+          const x3 = x + 1 >= width ? width - 1 : x + 1;
+          const x4 = x + 2 >= width ? width - 1 : x + 2;
+          horiz[row + x] =
+            (lum[row + x2] +
+              2 * lum[row + x1] +
+              3 * lum[row + x] +
+              2 * lum[row + x3] +
+              lum[row + x4]) /
+            9;
+        }
+      }
+      for (let y = 0; y < height; y++) {
+        const y2 = (y - 2 < 0 ? 0 : y - 2) * width;
+        const y1 = (y - 1 < 0 ? 0 : y - 1) * width;
+        const y0 = y * width;
+        const y3 = (y + 1 >= height ? height - 1 : y + 1) * width;
+        const y4 = (y + 2 >= height ? height - 1 : y + 2) * width;
+        for (let x = 0; x < width; x++) {
+          wideBlur[y0 + x] =
+            (horiz[y2 + x] +
+              2 * horiz[y1 + x] +
+              3 * horiz[y0 + x] +
+              2 * horiz[y3 + x] +
+              horiz[y4 + x]) /
+            9;
+        }
+      }
+    }
+
+    const coring = 2.2;
     for (let y = 1; y < height - 1; y++) {
       const row = y * width;
       for (let x = 1; x < width - 1; x++) {
         const p = row + x;
-        const centerL = lum[p];
+        const cL = lum[p];
+        let totalDelta = 0;
 
-        // 3x3 Gaussian-weighted blur of luminance
-        const blurL =
-          (lum[p - width - 1] +
-            2 * lum[p - width] +
-            lum[p - width + 1] +
-            2 * lum[p - 1] +
-            4 * centerL +
-            2 * lum[p + 1] +
-            lum[p + width - 1] +
-            2 * lum[p + width] +
-            lum[p + width + 1]) *
-          0.0625;
+        if (hasSharpness) {
+          const blur3 =
+            (lum[p - width - 1] +
+              2 * lum[p - width] +
+              lum[p - width + 1] +
+              2 * lum[p - 1] +
+              4 * cL +
+              2 * lum[p + 1] +
+              lum[p + width - 1] +
+              2 * lum[p + width] +
+              lum[p + width + 1]) *
+            0.0625;
+          const detail = cL - blur3;
+          if (Math.abs(detail) > coring) {
+            totalDelta += Math.max(-24, Math.min(24, detail)) * sharpAmt;
+          }
+        }
 
-        const detail = centerL - blurL;
-        const absDetail = Math.abs(detail);
+        if (wideBlur && (hasDefinition || hasClarity)) {
+          const wideDetail = cL - wideBlur[p];
+          const midWeight = Math.sin(Math.PI * clamp01(cL / 255));
+          if (hasDefinition) {
+            totalDelta += Math.max(-22, Math.min(22, wideDetail)) * defAmt;
+          }
+          if (hasClarity) {
+            totalDelta += Math.max(-28, Math.min(28, wideDetail)) * clarityAmt * (0.45 + 0.55 * midWeight);
+          }
+        }
 
-        if (absDetail > coringThreshold) {
-          // Soft-clamped detail boost prevents harsh ringing halos
-          const clampedDetail = Math.max(-22, Math.min(22, detail));
-          const delta = clampedDetail * amount;
+        if (totalDelta !== 0) {
           const idx = p * 4;
-          data[idx] = clampByte(data[idx] + delta);
-          data[idx + 1] = clampByte(data[idx + 1] + delta);
-          data[idx + 2] = clampByte(data[idx + 2] + delta);
+          // Slightly soften micro-sharpening on smooth skin so portraits stay natural
+          const r = data[idx];
+          const g = data[idx + 1];
+          const b = data[idx + 2];
+          const skinDamp = r > g && g > b && r - g < 85 ? 0.72 : 1.0;
+          const d = totalDelta * skinDamp;
+          data[idx] = clampByte(r + d);
+          data[idx + 1] = clampByte(g + d);
+          data[idx + 2] = clampByte(b + d);
         }
       }
     }
   }
+}
 
-  postProgress('Encoding cleaned photo', 96);
-  workerSelf.postMessage({ type: 'done', buffer: data.buffer }, [data.buffer]);
+self.onmessage = (event: MessageEvent<WorkerInput>) => {
+  const { requestId, mode, buffer, width, height, config, autoWb, reportProgress = true } = event.data;
+  const data = new Uint8ClampedArray(buffer);
+
+  let analysis: AutoAnalysisMetrics | null = null;
+  let effectiveConfig = config;
+  let wb = autoWb ?? { r: 1, g: 1, b: 1 };
+
+  if (mode === 'analyze-and-process') {
+    postProgress('Analyzing exposure, dynamic range & skin tones', 24, reportProgress);
+    analysis = analyzePhotoPixels(data, width, height);
+    wb = { r: analysis.wbGainR, g: analysis.wbGainG, b: analysis.wbGainB };
+
+    if (config.mode === 'auto') {
+      effectiveConfig = {
+        ...config,
+        adjustments: analysis.recommendedAdjustments,
+      };
+    }
+  }
+
+  runPipeline(data, width, height, effectiveConfig, wb, reportProgress);
+
+  postProgress('Preparing final photo', 95, reportProgress);
+  workerSelf.postMessage(
+    {
+      type: 'done',
+      requestId,
+      buffer: data.buffer,
+      analysis,
+      effectiveConfig,
+    },
+    [data.buffer]
+  );
 };

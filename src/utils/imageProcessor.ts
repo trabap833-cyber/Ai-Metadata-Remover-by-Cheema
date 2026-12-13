@@ -1,5 +1,7 @@
 import type {
-  EnhancementOptions,
+  AutoAnalysisMetrics,
+  EditPipelineConfig,
+  FilterId,
   OutputFormat,
   ProcessedPhotoResult,
   ProcessingProgress,
@@ -14,6 +16,7 @@ import {
 
 const MAX_FILE_SIZE_BYTES = 50 * 1024 * 1024; // 50 MB safety cap
 const MAX_MOBILE_CANVAS_PIXELS = 4096 * 4096; // 16.7 MP safe upper bound for browser canvases
+const PREVIEW_MAX_EDGE = 960;
 
 export function formatBytes(bytes: number): string {
   if (bytes < 1024) return `${bytes} B`;
@@ -22,11 +25,18 @@ export function formatBytes(bytes: number): string {
   return `${(kb / 1024).toFixed(2)} MB`;
 }
 
-export function validateImageFile(file: File): { valid: boolean; mimeType?: SupportedMimeType; error?: string } {
+export function validateImageFile(
+  file: File
+): { valid: boolean; mimeType?: SupportedMimeType; error?: string } {
   const lowerName = file.name.toLowerCase();
   let mimeType: SupportedMimeType | undefined;
 
-  if (file.type === 'image/jpeg' || file.type === 'image/jpg' || lowerName.endsWith('.jpg') || lowerName.endsWith('.jpeg')) {
+  if (
+    file.type === 'image/jpeg' ||
+    file.type === 'image/jpg' ||
+    lowerName.endsWith('.jpg') ||
+    lowerName.endsWith('.jpeg')
+  ) {
     mimeType = 'image/jpeg';
   } else if (file.type === 'image/png' || lowerName.endsWith('.png')) {
     mimeType = 'image/png';
@@ -55,6 +65,16 @@ export function validateImageFile(file: File): { valid: boolean; mimeType?: Supp
   return { valid: true, mimeType };
 }
 
+function loadHtmlImage(url: string): Promise<HTMLImageElement> {
+  return new Promise((resolve, reject) => {
+    const img = new Image();
+    img.onload = () => resolve(img);
+    img.onerror = () =>
+      reject(new Error('Could not decode this photo. The file may be corrupted.'));
+    img.src = url;
+  });
+}
+
 export async function inspectUploadedPhoto(
   file: File
 ): Promise<{ info: UploadedPhotoInfo; preserved: PreservedProvenance }> {
@@ -66,7 +86,6 @@ export async function inspectUploadedPhoto(
   const previewUrl = URL.createObjectURL(file);
 
   try {
-    // Decode dimensions reliably
     let width = 0;
     let height = 0;
 
@@ -107,33 +126,91 @@ export async function inspectUploadedPhoto(
   }
 }
 
-function loadHtmlImage(url: string): Promise<HTMLImageElement> {
-  return new Promise((resolve, reject) => {
-    const img = new Image();
-    img.onload = () => resolve(img);
-    img.onerror = () => reject(new Error('Could not decode this photo. The file may be corrupted.'));
-    img.src = url;
-  });
+export interface PreviewWorkingAssets {
+  previewImageData: ImageData;
+  thumbImageData: ImageData;
 }
 
-function buildCleanFilename(originalName: string, format: OutputFormat, isCleanOnly: boolean): string {
-  const base = originalName.replace(/\.[^/.]+$/, '').replace(/[^a-zA-Z0-9_-]+/g, '-').replace(/^-+|-+$/g, '') || 'photo';
-  const suffix = isCleanOnly ? 'cleaned' : 'cleaned-enhanced';
+export async function createPreviewWorkingAssets(
+  photo: UploadedPhotoInfo
+): Promise<PreviewWorkingAssets> {
+  const scale = Math.min(1, PREVIEW_MAX_EDGE / Math.max(photo.width, photo.height));
+  const pW = Math.max(1, Math.round(photo.width * scale));
+  const pH = Math.max(1, Math.round(photo.height * scale));
+
+  const previewCanvas = document.createElement('canvas');
+  previewCanvas.width = pW;
+  previewCanvas.height = pH;
+  const pCtx = previewCanvas.getContext('2d', { willReadFrequently: true });
+  if (!pCtx) throw new Error('Canvas unavailable.');
+
+  const thumbSize = 96;
+  const thumbCanvas = document.createElement('canvas');
+  thumbCanvas.width = thumbSize;
+  thumbCanvas.height = thumbSize;
+  const tCtx = thumbCanvas.getContext('2d', { willReadFrequently: true });
+  if (!tCtx) throw new Error('Canvas unavailable.');
+
+  if ('createImageBitmap' in window) {
+    const bitmap = await createImageBitmap(photo.file, { imageOrientation: 'from-image' });
+    pCtx.drawImage(bitmap, 0, 0, pW, pH);
+    // Center-crop square thumbnail
+    const minSide = Math.min(bitmap.width, bitmap.height);
+    const sx = (bitmap.width - minSide) / 2;
+    const sy = (bitmap.height - minSide) / 2;
+    tCtx.drawImage(bitmap, sx, sy, minSide, minSide, 0, 0, thumbSize, thumbSize);
+    bitmap.close();
+  } else {
+    const img = await loadHtmlImage(photo.previewUrl);
+    pCtx.drawImage(img, 0, 0, pW, pH);
+    const minSide = Math.min(img.naturalWidth, img.naturalHeight);
+    const sx = (img.naturalWidth - minSide) / 2;
+    const sy = (img.naturalHeight - minSide) / 2;
+    tCtx.drawImage(img, sx, sy, minSide, minSide, 0, 0, thumbSize, thumbSize);
+  }
+
+  const previewImageData = pCtx.getImageData(0, 0, pW, pH);
+  const thumbImageData = tCtx.getImageData(0, 0, thumbSize, thumbSize);
+
+  previewCanvas.width = 0;
+  previewCanvas.height = 0;
+  thumbCanvas.width = 0;
+  thumbCanvas.height = 0;
+
+  return { previewImageData, thumbImageData };
+}
+
+function buildOutputFilename(
+  originalName: string,
+  format: OutputFormat,
+  config: EditPipelineConfig
+): string {
+  const base =
+    originalName
+      .replace(/\.[^/.]+$/, '')
+      .replace(/[^a-zA-Z0-9_-]+/g, '-')
+      .replace(/^-+|-+$/g, '') || 'photo';
+
+  let suffix = 'edited';
+  if (config.mode === 'clean-only') suffix = 'cleaned';
+  else if (config.mode === 'auto') suffix = 'auto-enhanced';
   const ext = format === 'image/png' ? 'png' : 'jpg';
   return `${base}-${suffix}.${ext}`;
 }
 
-export async function processPhotoInBrowser(params: {
+export async function processPhotoFullResolution(params: {
   photo: UploadedPhotoInfo;
   preserved: PreservedProvenance;
-  options: EnhancementOptions;
+  config: EditPipelineConfig;
   outputFormat: OutputFormat;
+  analyzeMode: 'analyze-and-process' | 'process-only';
+  autoWb?: { r: number; g: number; b: number };
   onProgress: (progress: ProcessingProgress) => void;
 }): Promise<ProcessedPhotoResult> {
-  const { photo, preserved, options, outputFormat, onProgress } = params;
+  const { photo, preserved, config, outputFormat, analyzeMode, autoWb, onProgress } = params;
   const startTime = performance.now();
 
-  onProgress({ stage: 'Decoding original pixels safely', percent: 10 });
+  onProgress({ stage: 'Decoding photo at full quality', percent: 10 });
 
   let targetWidth = photo.width;
   let targetHeight = photo.height;
@@ -155,7 +232,6 @@ export async function processPhotoInBrowser(params: {
     throw new Error('Browser canvas context is unavailable on this device.');
   }
 
-  // Draw decoded image (automatically applies EXIF orientation and strips container metadata)
   if ('createImageBitmap' in window) {
     const bitmap = await createImageBitmap(photo.file, { imageOrientation: 'from-image' });
     ctx.drawImage(bitmap, 0, 0, targetWidth, targetHeight);
@@ -165,22 +241,44 @@ export async function processPhotoInBrowser(params: {
     ctx.drawImage(img, 0, 0, targetWidth, targetHeight);
   }
 
-  onProgress({ stage: 'Stripping personal EXIF, GPS & device tags', percent: 18 });
+  onProgress({
+    stage: config.stripPersonalMetadata
+      ? 'Removing EXIF, GPS & camera metadata'
+      : 'Preparing image pixels',
+    percent: 16,
+  });
 
   const imageData = ctx.getImageData(0, 0, targetWidth, targetHeight);
 
-  // Process pixels inside dedicated Web Worker
-  const enhancedBuffer = await new Promise<ArrayBuffer>((resolve, reject) => {
-    const worker = new Worker(new URL('../workers/imageEnhancer.worker.ts', import.meta.url), {
-      type: 'module',
-    });
+  const workerResult = await new Promise<{
+    buffer: ArrayBuffer;
+    analysis: AutoAnalysisMetrics | null;
+    effectiveConfig: EditPipelineConfig;
+  }>((resolve, reject) => {
+    const worker = new Worker(
+      new URL('../workers/imageEnhancer.worker.ts', import.meta.url),
+      { type: 'module' }
+    );
 
-    worker.onmessage = (e: MessageEvent<{ type: string; stage?: string; percent?: number; buffer?: ArrayBuffer }>) => {
+    worker.onmessage = (
+      e: MessageEvent<{
+        type: string;
+        stage?: string;
+        percent?: number;
+        buffer?: ArrayBuffer;
+        analysis?: AutoAnalysisMetrics | null;
+        effectiveConfig?: EditPipelineConfig;
+      }>
+    ) => {
       if (e.data.type === 'progress' && e.data.stage && typeof e.data.percent === 'number') {
         onProgress({ stage: e.data.stage, percent: e.data.percent });
-      } else if (e.data.type === 'done' && e.data.buffer) {
+      } else if (e.data.type === 'done' && e.data.buffer && e.data.effectiveConfig) {
         worker.terminate();
-        resolve(e.data.buffer);
+        resolve({
+          buffer: e.data.buffer,
+          analysis: e.data.analysis ?? null,
+          effectiveConfig: e.data.effectiveConfig,
+        });
       }
     };
 
@@ -192,21 +290,28 @@ export async function processPhotoInBrowser(params: {
     const bufferCopy = imageData.data.buffer.slice(0);
     worker.postMessage(
       {
+        mode: analyzeMode,
         buffer: bufferCopy,
         width: targetWidth,
         height: targetHeight,
-        options,
+        config,
+        autoWb,
+        reportProgress: true,
       },
       [bufferCopy]
     );
   });
 
-  const processedImageData = new ImageData(new Uint8ClampedArray(enhancedBuffer), targetWidth, targetHeight);
+  const processedImageData = new ImageData(
+    new Uint8ClampedArray(workerResult.buffer),
+    targetWidth,
+    targetHeight
+  );
   ctx.putImageData(processedImageData, 0, 0);
 
-  onProgress({ stage: 'Generating clean high-quality image', percent: 94 });
+  onProgress({ stage: 'Encoding high-quality output', percent: 96 });
 
-  const quality = outputFormat === 'image/jpeg' ? 0.94 : undefined;
+  const quality = outputFormat === 'image/jpeg' ? 0.96 : undefined;
   const rawBlob = await new Promise<Blob>((resolve, reject) => {
     canvas.toBlob(
       (b) => {
@@ -218,12 +323,13 @@ export async function processPhotoInBrowser(params: {
     );
   });
 
-  // Immediately release canvas memory
   canvas.width = 0;
   canvas.height = 0;
 
-  // Re-attach preserved C2PA Content Credentials / AI disclosure provenance if present
-  const finalBlob = await injectPreservedProvenance(rawBlob, preserved);
+  const finalBlob = config.preserveProvenance
+    ? await injectPreservedProvenance(rawBlob, preserved)
+    : rawBlob;
+
   const outputUrl = URL.createObjectURL(finalBlob);
   const processingTimeMs = Math.round(performance.now() - startTime);
 
@@ -234,7 +340,7 @@ export async function processPhotoInBrowser(params: {
     outputUrl,
     outputBlob: finalBlob,
     outputFormat,
-    outputFilename: buildCleanFilename(photo.name, outputFormat, options.preset === 'clean-only'),
+    outputFilename: buildOutputFilename(photo.name, outputFormat, workerResult.effectiveConfig),
     outputSizeBytes: finalBlob.size,
     width: targetWidth,
     height: targetHeight,
@@ -252,6 +358,116 @@ export async function processPhotoInBrowser(params: {
       dateTaken: null,
       gpsSummary: null,
     },
-    optionsUsed: { ...options },
+    configUsed: workerResult.effectiveConfig,
+    autoMetrics: workerResult.analysis,
   };
+}
+
+/**
+ * Persistent preview worker for instant live preview while dragging manual sliders
+ */
+let persistentPreviewWorker: Worker | null = null;
+let previewRequestCounter = 0;
+
+function getPreviewWorker(): Worker {
+  if (!persistentPreviewWorker) {
+    persistentPreviewWorker = new Worker(
+      new URL('../workers/imageEnhancer.worker.ts', import.meta.url),
+      { type: 'module' }
+    );
+  }
+  return persistentPreviewWorker;
+}
+
+export function terminatePreviewWorker() {
+  if (persistentPreviewWorker) {
+    persistentPreviewWorker.terminate();
+    persistentPreviewWorker = null;
+  }
+}
+
+export async function renderLivePreviewDataUrl(params: {
+  previewImageData: ImageData;
+  config: EditPipelineConfig;
+  autoWb?: { r: number; g: number; b: number };
+}): Promise<string> {
+  const { previewImageData, config, autoWb } = params;
+  const worker = getPreviewWorker();
+  const reqId = ++previewRequestCounter;
+
+  const outBuffer = await new Promise<ArrayBuffer>((resolve, reject) => {
+    const onMessage = (
+      e: MessageEvent<{ type: string; requestId?: number; buffer?: ArrayBuffer }>
+    ) => {
+      if (e.data.type === 'done' && e.data.requestId === reqId && e.data.buffer) {
+        worker.removeEventListener('message', onMessage);
+        worker.removeEventListener('error', onError);
+        resolve(e.data.buffer);
+      }
+    };
+    const onError = (err: ErrorEvent) => {
+      worker.removeEventListener('message', onMessage);
+      worker.removeEventListener('error', onError);
+      reject(new Error(err.message || 'Preview worker error'));
+    };
+
+    worker.addEventListener('message', onMessage);
+    worker.addEventListener('error', onError);
+
+    const copy = previewImageData.data.buffer.slice(0);
+    worker.postMessage(
+      {
+        requestId: reqId,
+        mode: 'process-only',
+        buffer: copy,
+        width: previewImageData.width,
+        height: previewImageData.height,
+        config,
+        autoWb,
+        reportProgress: false,
+      },
+      [copy]
+    );
+  });
+
+  const canvas = document.createElement('canvas');
+  canvas.width = previewImageData.width;
+  canvas.height = previewImageData.height;
+  const ctx = canvas.getContext('2d');
+  if (!ctx) return '';
+
+  ctx.putImageData(
+    new ImageData(new Uint8ClampedArray(outBuffer), previewImageData.width, previewImageData.height),
+    0,
+    0
+  );
+  const url = canvas.toDataURL('image/jpeg', 0.9);
+  canvas.width = 0;
+  canvas.height = 0;
+  return url;
+}
+
+export async function generateFilterThumbnails(params: {
+  thumbImageData: ImageData;
+  baseConfig: EditPipelineConfig;
+  autoWb?: { r: number; g: number; b: number };
+  filterIds: FilterId[];
+}): Promise<Record<FilterId, string>> {
+  const { thumbImageData, baseConfig, autoWb, filterIds } = params;
+  const out: Partial<Record<FilterId, string>> = {};
+
+  for (const filter of filterIds) {
+    const url = await renderLivePreviewDataUrl({
+      previewImageData: thumbImageData,
+      config: {
+        ...baseConfig,
+        filter,
+        filterIntensity: filter === 'none' ? 0 : 100,
+      },
+      autoWb,
+    });
+    out[filter] = url;
+  }
+
+  return out as Record<FilterId, string>;
 }
