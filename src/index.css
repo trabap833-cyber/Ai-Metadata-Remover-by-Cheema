@@ -254,3 +254,12 @@ input[type="range"].studio-slider::-moz-range-thumb {
     animation: none !important;
   }
 }
+
+.no-scrollbar {
+  -ms-overflow-style: none;
+  scrollbar-width: none;
+}
+
+.no-scrollbar::-webkit-scrollbar {
+  display: none;
+}

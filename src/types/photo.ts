@@ -1,80 +1,155 @@
 export type SupportedMimeType = 'image/jpeg' | 'image/png' | 'image/webp';
 
-export type EditorMode = 'auto' | 'manual' | 'clean-only';
-
 export type OutputFormat = 'image/jpeg' | 'image/png';
+
+export type ToolCategory =
+  | 'ai'
+  | 'light'
+  | 'color'
+  | 'details'
+  | 'portrait'
+  | 'filters'
+  | 'crop'
+  | 'export';
+
+export type AiToolId =
+  | 'ai-enhance'
+  | 'face-restore'
+  | 'hd-upscale'
+  | 'blur-removal'
+  | 'old-photo-restore';
+
+export type AiExecutionBackend = 'webgpu' | 'wasm';
+
+export type AiModelId =
+  | 'realesr-general-x4v3'
+  | 'realesr-general-x4v3-dn50'
+  | 'realesrgan-x4plus'
+  | 'yunet-face-detector'
+  | 'gfpgan-v1.4';
 
 export type FilterId =
   | 'none'
   | 'natural'
   | 'vivid'
   | 'cinematic'
-  | 'dramatic'
-  | 'portrait'
   | 'warm'
   | 'cool'
+  | 'dramatic'
   | 'vintage'
   | 'bw';
 
+export type AspectRatioPreset =
+  | 'free'
+  | 'original'
+  | '1:1'
+  | '4:5'
+  | '4:3'
+  | '16:9'
+  | '9:16';
+
+export interface CropRect {
+  x: number; // 0..1
+  y: number; // 0..1
+  width: number; // 0..1
+  height: number; // 0..1
+}
+
+export interface CropTransform {
+  aspectRatio: AspectRatioPreset;
+  cropRect: CropRect;
+  rotateDeg: 0 | 90 | 180 | 270;
+  straightenDeg: number; // -45..45
+  flipH: boolean;
+  flipV: boolean;
+}
+
+export const DEFAULT_CROP_TRANSFORM: CropTransform = {
+  aspectRatio: 'original',
+  cropRect: { x: 0, y: 0, width: 1, height: 1 },
+  rotateDeg: 0,
+  straightenDeg: 0,
+  flipH: false,
+  flipV: false,
+};
+
 export interface ManualAdjustments {
-  exposure: number; // -100 to 100
-  brilliance: number; // -100 to 100
-  brightness: number; // -100 to 100
-  contrast: number; // -100 to 100
-  highlights: number; // -100 to 100
-  shadows: number; // -100 to 100
-  saturation: number; // -100 to 100
-  vibrance: number; // -100 to 100
-  warmth: number; // -100 to 100
-  tint: number; // -100 to 100
-  sharpness: number; // 0 to 100
-  definition: number; // 0 to 100
-  clarity: number; // -100 to 100
-  noiseReduction: number; // 0 to 100
-  vignette: number; // -100 to 100
+  // Light
+  exposure: number; // -100..100
+  brightness: number; // -100..100
+  contrast: number; // -100..100
+  highlights: number; // -100..100
+  shadows: number; // -100..100
+  blackPoint: number; // -100..100
+  // Color
+  saturation: number; // -100..100
+  vibrance: number; // -100..100
+  temperature: number; // -100..100
+  tint: number; // -100..100
+  // Details
+  sharpness: number; // 0..100
+  clarity: number; // -100..100
+  definition: number; // 0..100
+  noiseReduction: number; // 0..100
+  // Portrait
+  skinEnhancement: number; // 0..100
+  faceDetailRecovery: number; // 0..100
+  portraitLighting: number; // -100..100
 }
 
 export const ZERO_ADJUSTMENTS: ManualAdjustments = {
   exposure: 0,
-  brilliance: 0,
   brightness: 0,
   contrast: 0,
   highlights: 0,
   shadows: 0,
+  blackPoint: 0,
   saturation: 0,
   vibrance: 0,
-  warmth: 0,
+  temperature: 0,
   tint: 0,
   sharpness: 0,
-  definition: 0,
   clarity: 0,
+  definition: 0,
   noiseReduction: 0,
-  vignette: 0,
+  skinEnhancement: 0,
+  faceDetailRecovery: 0,
+  portraitLighting: 0,
 };
 
-export interface AutoAnalysisMetrics {
-  meanLuminance: number;
-  p05: number;
-  p50: number;
-  p95: number;
-  estimatedNoise: number;
-  skinPixelRatio: number;
-  isLowLight: boolean;
-  isHighContrast: boolean;
-  isPortraitLikely: boolean;
-  wbGainR: number;
-  wbGainG: number;
-  wbGainB: number;
-  recommendedAdjustments: ManualAdjustments;
-}
-
-export interface EditPipelineConfig {
-  mode: EditorMode;
+export interface EditorSnapshot {
+  baseSource: 'original' | 'ai';
   adjustments: ManualAdjustments;
   filter: FilterId;
-  filterIntensity: number; // 0 to 100
-  stripPersonalMetadata: boolean;
-  preserveProvenance: boolean;
+  filterIntensity: number; // 0..100
+  crop: CropTransform;
+}
+
+export type ComparisonTarget =
+  | 'original-vs-edited'
+  | 'original-vs-ai'
+  | 'ai-vs-edited';
+
+export interface LocalAiCapabilities {
+  webgpuSupported: boolean;
+  webgpuAdapterName: string | null;
+  preferredBackend: AiExecutionBackend;
+  indexedDbAvailable: boolean;
+  cachedModels: AiModelId[];
+}
+
+export interface AiRestorationResult {
+  tool: AiToolId;
+  blob: Blob;
+  url: string;
+  width: number;
+  height: number;
+  modelUsed: string;
+  backend: AiExecutionBackend;
+  facesRestored: number;
+  fromCache: boolean;
+  processingMs: number;
+  note?: string;
 }
 
 export interface DetectedMetadataSummary {
@@ -107,7 +182,7 @@ export interface UploadedPhotoInfo {
   metadata: DetectedMetadataSummary;
 }
 
-export interface ProcessedPhotoResult {
+export interface ExportedPhotoResult {
   id: string;
   outputUrl: string;
   outputBlob: Blob;
@@ -119,11 +194,10 @@ export interface ProcessedPhotoResult {
   processingTimeMs: number;
   wasResizedForMemory: boolean;
   metadataAfterClean: DetectedMetadataSummary;
-  configUsed: EditPipelineConfig;
-  autoMetrics: AutoAnalysisMetrics | null;
 }
 
 export interface ProcessingProgress {
   stage: string;
   percent: number;
+  detail?: string;
 }
